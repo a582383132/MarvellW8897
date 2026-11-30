@@ -18,6 +18,7 @@
 #include "MarvellW8897FirmwareProtocol.hpp"
 #include "MarvellW8897PciBars.hpp"
 #include "MarvellW8897Transport.hpp"
+#include "MarvellW8897WifiTypes.hpp"
 
 namespace MarvellW8897MlanHost { struct Context; }
 class IOWorkLoop;
@@ -48,11 +49,12 @@ private:
     bool                       fMacValid { false };
     bool                       fNetworkEnabled { false };
     bool                       fLinkAssociated { false };
-    uint64_t                   fTxLockDrops { 0 };
+    uint64_t                   fTxSubmitFailures { 0 };
     uint64_t                   fRxLockDrops { 0 };
     uint32_t                   fRxInFlight { 0 };
 
     void releaseMappedBars();
+    IOOutputQueue* createOutputQueue() APPLE_KEXT_OVERRIDE;
 
 public:
     IOService* probe(IOService* provider, SInt32* score) APPLE_KEXT_OVERRIDE;
@@ -78,9 +80,12 @@ public:
     bool getMlanCoreStatus(uint64_t out[6]);
     IOReturn requestMlanScan(const uint8_t* ssid, uint32_t length);
     bool getMlanScanStatus(uint64_t out[4]);
+    bool getMlanScanResults(MarvellW8897Wifi::ScanResultList& out);
     IOReturn requestMlanConnect(const uint8_t* ssid, uint32_t ssidLength,
                                 const uint8_t* passphrase, uint32_t passphraseLength);
     bool getMlanConnectStatus(uint64_t out[4]);
+    IOReturn requestMlanDisconnect();
+    bool getMlanConnectionInfo(MarvellW8897Wifi::ConnectionInfo& out);
     static void sMlanInterrupt(OSObject* owner, IOInterruptEventSource* source, int count);
     static void sAutoStart(thread_call_param_t owner, thread_call_param_t);
     void mlanCoreReady(const uint8_t mac[6], bool associated);

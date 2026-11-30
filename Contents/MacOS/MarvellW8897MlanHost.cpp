@@ -26,8 +26,17 @@ extern "C" {
 namespace MarvellW8897MlanHost {
 
 struct DmaMapping;
+struct Allocation;
 struct Context {
     MarvellW8897Controller* controller;
+    IOSimpleLock* atomicPoolLock;
+    Allocation* atomicFree;
+    t_u32 atomicPoolCount;
+    t_u32 atomicPoolAvailable;
+    t_u64 atomicPoolFailures;
+    IOSimpleLock* deferredFreeLock;
+    Allocation* deferredFree;
+    thread_call_t deferredFreeCall;
     mlan_device device;
     void* adapter;
     IOLock* mappingLock;
@@ -66,11 +75,15 @@ struct Context {
     t_u32 scanResultPhase;
     t_u32 scanStatus;
     t_u32 scanCount;
+    MarvellW8897Wifi::ScanResultList cachedScanResults;
     IOLock* connectLock;
     mlan_ioctl_req connectRequest;
     mlan_ds_sec_cfg connectSecurity;
     mlan_ds_misc_cfg connectMisc;
     mlan_ds_bss connectBss;
+    mlan_ioctl_req disconnectRequest;
+    mlan_ds_bss disconnectBss;
+    t_u32 disconnectPending;
     t_u8 connectSsid[MLAN_MAX_SSID_LENGTH];
     t_u8 connectPassphrase[MLAN_MAX_PASSPHRASE_LENGTH];
     t_u32 connectSsidLength;
@@ -81,6 +94,16 @@ struct Context {
     t_u32 connectStatus;
     bool connectPrefer5Attempted;
     bool connectPrefer5Disabled;
+    t_u8 connectSelectedChannel;
+    int8_t connectSelectedRssi;
+    t_u8 connectSelectedSecurity;
+    t_u8 connectSelectedBssid[MLAN_MAC_ADDR_LENGTH];
+    t_u8 activeSsid[MLAN_MAX_SSID_LENGTH];
+    t_u32 activeSsidLength;
+    t_u8 activeChannel;
+    int8_t activeRssi;
+    t_u8 activeSecurity;
+    t_u8 activeBssid[MLAN_MAC_ADDR_LENGTH];
 };
 
 struct DmaMapping {
@@ -104,12 +127,82 @@ bool isShuttingDown(const Context* host)
 void beginShutdown(Context* host)
 { __atomic_store_n(&host->shuttingDown, 1U, __ATOMIC_RELEASE); }
 
+} // namespace
+
 struct Allocation {
     size_t total;
     uint64_t magic;
+    Context* poolOwner;
+    Allocation* next;
 };
+
+namespace {
 constexpr uint64_t kAllocationMagic = 0x4d4c414e38383937ULL;
 constexpr t_u32 kDmaFromDevice = 2;
+constexpr size_t kAtomicAllocationSize = 16384;
+constexpr unsigned kAtomicAllocationCount = 256;
+
+bool initializeAtomicPool(Context* host)
+{
+    host->atomicPoolLock = IOSimpleLockAlloc();
+    if (!host->atomicPoolLock) return false;
+    for (unsigned i = 0; i < kAtomicAllocationCount; ++i) {
+        auto* entry = static_cast<Allocation*>(
+            IOMalloc(sizeof(Allocation) + kAtomicAllocationSize));
+        if (!entry) return false;
+        entry->total = sizeof(Allocation) + kAtomicAllocationSize;
+        entry->magic = 0;
+        entry->poolOwner = host;
+        entry->next = host->atomicFree;
+        host->atomicFree = entry;
+        ++host->atomicPoolCount;
+        ++host->atomicPoolAvailable;
+    }
+    return true;
+}
+
+bool destroyAtomicPool(Context* host)
+{
+    // Called only after the core and its workers have stopped. If MLAN still
+    // owns an entry, leave the host and pool alive rather than freeing memory
+    // that might still be in use.
+    if (host->atomicPoolAvailable != host->atomicPoolCount) {
+        IOLog("MarvellW8897: atomic pool still has outstanding allocations; retaining pool\n");
+        return false;
+    }
+    while (host->atomicFree) {
+        Allocation* entry = host->atomicFree;
+        host->atomicFree = entry->next;
+        IOFree(entry, sizeof(Allocation) + kAtomicAllocationSize);
+    }
+    if (host->atomicPoolLock) IOSimpleLockFree(host->atomicPoolLock);
+    return true;
+}
+
+void* allocateAtomic(Context* host, size_t size)
+{
+    if (!host || !host->atomicPoolLock || size > kAtomicAllocationSize) {
+        if (host) __atomic_add_fetch(&host->atomicPoolFailures, 1, __ATOMIC_RELAXED);
+        return nullptr;
+    }
+    IOSimpleLockLock(host->atomicPoolLock);
+    Allocation* entry = host->atomicFree;
+    if (entry) {
+        host->atomicFree = entry->next;
+        --host->atomicPoolAvailable;
+        entry->next = nullptr;
+        entry->total = sizeof(Allocation) + size;
+        entry->magic = kAllocationMagic;
+    }
+    IOSimpleLockUnlock(host->atomicPoolLock);
+    if (!entry) {
+        __atomic_add_fetch(&host->atomicPoolFailures, 1, __ATOMIC_RELAXED);
+        return nullptr;
+    }
+    void* data = entry + 1;
+    bzero(data, size);
+    return data;
+}
 
 void* allocate(size_t size)
 {
@@ -119,6 +212,8 @@ void* allocate(size_t size)
     if (!header) return nullptr;
     header->total = total;
     header->magic = kAllocationMagic;
+    header->poolOwner = nullptr;
+    header->next = nullptr;
     void* data = header + 1;
     bzero(data, size);
     return data;
@@ -134,7 +229,66 @@ void deallocate(void* data)
     }
     const size_t total = header->total;
     header->magic = 0;
+    if (header->poolOwner) {
+        Context* host = header->poolOwner;
+        IOSimpleLockLock(host->atomicPoolLock);
+        header->next = host->atomicFree;
+        host->atomicFree = header;
+        ++host->atomicPoolAvailable;
+        IOSimpleLockUnlock(host->atomicPoolLock);
+        return;
+    }
     IOFree(header, total);
+}
+
+// MLAN may complete or discard packets while it holds a spinlock, including
+// during ordinary station disconnect. Queue heap-backed frees for a worker;
+// atomic-pool entries can be returned immediately without sleeping.
+void deferDeallocate(Context* host, void* data)
+{
+    if (!data) return;
+    auto* header = static_cast<Allocation*>(data) - 1;
+    if (header->magic != kAllocationMagic) return;
+    if (header->poolOwner) {
+        deallocate(data);
+        return;
+    }
+    if (!host || !host->deferredFreeLock || !host->deferredFreeCall) return;
+    header->magic = 0;
+    IOSimpleLockLock(host->deferredFreeLock);
+    header->next = host->deferredFree;
+    host->deferredFree = header;
+    IOSimpleLockUnlock(host->deferredFreeLock);
+    thread_call_enter(host->deferredFreeCall);
+}
+
+void drainDeferredFrees(Context* host)
+{
+    IOSimpleLockLock(host->deferredFreeLock);
+    Allocation* list = host->deferredFree;
+    host->deferredFree = nullptr;
+    IOSimpleLockUnlock(host->deferredFreeLock);
+    while (list) {
+        Allocation* next = list->next;
+        IOFree(list, list->total);
+        list = next;
+    }
+}
+
+void deferredFreeCallFired(thread_call_param_t value, thread_call_param_t)
+{
+    drainDeferredFrees(static_cast<Context*>(value));
+}
+
+void destroyDeferredFrees(Context* host)
+{
+    if (host->deferredFreeCall) {
+        thread_call_cancel_wait(host->deferredFreeCall);
+        drainDeferredFrees(host);
+        thread_call_free(host->deferredFreeCall);
+        host->deferredFreeCall = nullptr;
+    }
+    if (host->deferredFreeLock) IOSimpleLockFree(host->deferredFreeLock);
 }
 
 bool packetDataWithinAllocation(const mlan_buffer* packet)
@@ -158,16 +312,17 @@ bool packetDataWithinAllocation(const mlan_buffer* packet)
            packet->data_len <= available - packet->data_offset;
 }
 
-mlan_status mallocCallback(t_void*, t_u32 size, t_u32, t_u8** out)
+mlan_status mallocCallback(t_void* value, t_u32 size, t_u32 flags, t_u8** out)
 {
     if (!out) return MLAN_STATUS_FAILURE;
-    *out = static_cast<t_u8*>(allocate(size));
+    *out = static_cast<t_u8*>((flags & MLAN_MEM_FLAG_ATOMIC)
+        ? allocateAtomic(static_cast<Context*>(value), size) : allocate(size));
     return *out ? MLAN_STATUS_SUCCESS : MLAN_STATUS_FAILURE;
 }
 
-mlan_status freeCallback(t_void*, t_u8* data)
+mlan_status freeCallback(t_void* value, t_u8* data)
 {
-    deallocate(data);
+    deferDeallocate(static_cast<Context*>(value), data);
     return MLAN_STATUS_SUCCESS;
 }
 
@@ -382,9 +537,9 @@ mlan_status allocBufferCallback(t_void*, t_u32 size, ppmlan_buffer out)
     return MLAN_STATUS_SUCCESS;
 }
 
-mlan_status freeBufferCallback(t_void*, pmlan_buffer buffer)
+mlan_status freeBufferCallback(t_void* value, pmlan_buffer buffer)
 {
-    deallocate(buffer);
+    deferDeallocate(static_cast<Context*>(value), buffer);
     return MLAN_STATUS_SUCCESS;
 }
 
@@ -635,7 +790,7 @@ mlan_status completionPacket(t_void* value, pmlan_buffer packet, mlan_status)
 {
     auto* host = static_cast<Context*>(value);
     if (!host || !packet || packet->pdesc != host) return MLAN_STATUS_FAILURE;
-    deallocate(packet);
+    deferDeallocate(host, packet);
     return MLAN_STATUS_SUCCESS;
 }
 mlan_status completionReceive(t_void*, pmlan_buffer, t_u32, mlan_status)
@@ -714,6 +869,116 @@ void networkCallFired(thread_call_param_t value, thread_call_param_t)
     host->controller->mlanCoreReady(
         host->mac, __atomic_load_n(&host->associated, __ATOMIC_ACQUIRE) != 0);
 }
+int8_t normalizeRssiDbm(t_s32 rawRssi)
+{
+    int dbm = rawRssi > 0 ? -static_cast<int>(rawRssi) : static_cast<int>(rawRssi);
+    if (dbm < -127) dbm = -127;
+    if (dbm > 0) dbm = 0;
+    return static_cast<int8_t>(dbm);
+}
+
+uint8_t classifyBssSecurity(const BSSDescriptor_t& entry)
+{
+    const bool hasRsn = entry.prsn_ie != nullptr;
+    const bool hasWpa = entry.pwpa_ie != nullptr;
+    const bool hasPrivacy = entry.privacy != 0 || entry.cap_info.privacy != 0;
+    if (hasRsn && hasWpa) return MarvellW8897Wifi::kSecurityWpaWpa2;
+    if (hasRsn) return MarvellW8897Wifi::kSecurityWpa2;
+    if (hasWpa) return MarvellW8897Wifi::kSecurityWpa;
+    if (hasPrivacy) return MarvellW8897Wifi::kSecurityWep;
+    return MarvellW8897Wifi::kSecurityOpen;
+}
+
+void snapshotScanResultsLocked(Context* host)
+{
+    bzero(&host->cachedScanResults, sizeof(host->cachedScanResults));
+    host->cachedScanResults.totalBssCount = host->scanCount;
+    host->cachedScanResults.scanPhase = host->scanPhase;
+    host->cachedScanResults.resultPhase = host->scanResultPhase;
+
+    const auto& response = host->scanReadData.param.scan_resp;
+    constexpr t_u32 kMaxScanEntries = 200;
+    if (!response.pscan_table || host->scanCount == 0 || host->scanCount > kMaxScanEntries)
+        return;
+
+    const auto* rawEntries = reinterpret_cast<const BSSDescriptor_t*>(response.pscan_table);
+    uint32_t count = 0;
+    auto& outEntries = host->cachedScanResults.entries;
+
+    for (t_u32 i = 0; i < host->scanCount; ++i) {
+        const auto& bss = rawEntries[i];
+        if (bss.ssid.ssid_len == 0 || bss.ssid.ssid_len > MLAN_MAX_SSID_LENGTH)
+            continue;
+        if (bss.ssid.ssid[0] == 0)
+            continue;
+        if (bss.channel == 0 || bss.channel > 196)
+            continue;
+
+        const uint8_t ssidLen = static_cast<uint8_t>(bss.ssid.ssid_len);
+        const int8_t rssi = normalizeRssiDbm(bss.rssi);
+        const uint8_t security = classifyBssSecurity(bss);
+        const uint8_t bandFlag = bss.channel > 14
+            ? MarvellW8897Wifi::kBand5GHz : MarvellW8897Wifi::kBand24GHz;
+
+        int existing = -1;
+        for (uint32_t j = 0; j < count; ++j) {
+            if (outEntries[j].ssidLength == ssidLen &&
+                memcmp(outEntries[j].ssid, bss.ssid.ssid, ssidLen) == 0) {
+                existing = static_cast<int>(j);
+                break;
+            }
+        }
+        if (existing >= 0) {
+            auto& dst = outEntries[existing];
+            dst.bandFlags |= bandFlag;
+            if (security > dst.security) dst.security = security;
+            if (rssi > dst.rssi || (rssi == dst.rssi && bss.channel > 14 && dst.channel <= 14)) {
+                dst.rssi = rssi;
+                dst.channel = static_cast<uint8_t>(bss.channel);
+                bcopy(bss.mac_address, dst.bssid, sizeof(dst.bssid));
+                dst.ageInSecs = bss.age_in_secs;
+            }
+            continue;
+        }
+
+        uint32_t slot = count;
+        if (count < MarvellW8897Wifi::kMaxScanResultEntries) {
+            ++count;
+        } else {
+            uint32_t weakest = 0;
+            for (uint32_t j = 1; j < count; ++j) {
+                if (outEntries[j].rssi < outEntries[weakest].rssi)
+                    weakest = j;
+            }
+            if (rssi <= outEntries[weakest].rssi) continue;
+            slot = weakest;
+        }
+
+        auto& dst = outEntries[slot];
+        bzero(&dst, sizeof(dst));
+        dst.ssidLength = ssidLen;
+        dst.channel = static_cast<uint8_t>(bss.channel);
+        dst.rssi = rssi;
+        dst.security = security;
+        bcopy(bss.mac_address, dst.bssid, sizeof(dst.bssid));
+        dst.bandFlags = bandFlag;
+        bcopy(bss.ssid.ssid, dst.ssid, ssidLen);
+        dst.ageInSecs = bss.age_in_secs;
+    }
+
+    // Insertion sort by RSSI descending so the strongest networks always come first.
+    for (uint32_t i = 1; i < count; ++i) {
+        MarvellW8897Wifi::ScanResultEntry key = outEntries[i];
+        uint32_t j = i;
+        while (j > 0 && outEntries[j - 1].rssi < key.rssi) {
+            outEntries[j] = outEntries[j - 1];
+            --j;
+        }
+        outEntries[j] = key;
+    }
+    host->cachedScanResults.count = count;
+}
+
 void scanReadCallFired(thread_call_param_t value, thread_call_param_t)
 {
     auto* host = static_cast<Context*>(value);
@@ -742,11 +1007,13 @@ void scanReadCallFired(thread_call_param_t value, thread_call_param_t)
     }
     IOLockLock(host->scanLock);
     if (host->scanResultPhase == 1) {
-        if (status == MLAN_STATUS_SUCCESS)
-            host->scanCount = host->scanReadData.param.scan_resp.num_in_scan_table;
-        else
-            host->scanStatus = static_cast<t_u32>(status);
         host->scanResultPhase = 2;
+        if (status == MLAN_STATUS_SUCCESS) {
+            host->scanCount = host->scanReadData.param.scan_resp.num_in_scan_table;
+            snapshotScanResultsLocked(host);
+        } else {
+            host->scanStatus = static_cast<t_u32>(status);
+        }
     }
     IOLockUnlock(host->scanLock);
     if (host->connectCall) thread_call_enter(host->connectCall);
@@ -801,8 +1068,13 @@ void finishConnectStep(Context* host, mlan_status status, t_u32 expectedPhase)
             bzero(&host->connectSecurity, sizeof(host->connectSecurity));
         }
         if (status == MLAN_STATUS_SUCCESS) {
-            if (oldPhase == 8)
+            if (oldPhase == 8) {
                 selectedChannel = host->connectBss.param.ssid_bssid.channel;
+                if (selectedChannel && selectedChannel <= 196)
+                    host->connectSelectedChannel = static_cast<t_u8>(selectedChannel);
+                bcopy(host->connectBss.param.ssid_bssid.bssid,
+                      host->connectSelectedBssid, sizeof(host->connectSelectedBssid));
+            }
             host->connectPhase = oldPhase == 9 ? 10 : oldPhase + 1;
             next = oldPhase != 9;
             awaitEvent = oldPhase == 9;
@@ -867,6 +1139,9 @@ void connectCallFired(thread_call_param_t value, thread_call_param_t)
     mlan_ssid_bssid foundBss {};
     t_u8 preferredBssid[MLAN_MAC_ADDR_LENGTH] = {};
     t_u16 preferredChannel = 0;
+    int8_t preferredRssi = 0;
+    t_u8 preferredSecurity = host->connectPassphraseLength
+        ? MarvellW8897Wifi::kSecurityWpa2 : MarvellW8897Wifi::kSecurityOpen;
     t_u32 fiveGHzCount = 0;
     t_u32 visibleFiveGHzCount = 0;
     if (phase == 8 && host->scanLock) {
@@ -880,6 +1155,11 @@ void connectCallFired(thread_call_param_t value, thread_call_param_t)
             const auto* entries = reinterpret_cast<const BSSDescriptor_t*>(
                 response.pscan_table);
             t_u8 bestSignal = 0;
+            t_u8 fallbackSignal = 0;
+            t_u16 fallbackChannel = 0;
+            int8_t fallbackRssi = 0;
+            t_u8 fallbackSecurity = preferredSecurity;
+            t_u8 fallbackBssid[MLAN_MAC_ADDR_LENGTH] = {};
             for (t_u32 i = 0; i < host->scanCount; ++i) {
                 const auto& entry = entries[i];
                 if (entry.channel > 14 && entry.channel <= 196)
@@ -890,19 +1170,40 @@ void connectCallFired(thread_call_param_t value, thread_call_param_t)
                            host->connectSsidLength) != 0)
                     continue;
                 if (entry.channel > 14) ++fiveGHzCount;
+                const t_u8 signal = SCAN_RSSI(entry.rssi);
+                if (!fallbackChannel || signal > fallbackSignal) {
+                    fallbackSignal = signal;
+                    fallbackChannel = static_cast<t_u16>(entry.channel);
+                    fallbackRssi = normalizeRssiDbm(entry.rssi);
+                    fallbackSecurity = classifyBssSecurity(entry);
+                    bcopy(entry.mac_address, fallbackBssid, sizeof(fallbackBssid));
+                }
                 const bool wantedBand = host->connectPrefer5Disabled
                     ? entry.channel <= 14 : entry.channel > 14;
                 if (!wantedBand) continue;
-                const t_u8 signal = SCAN_RSSI(entry.rssi);
                 if (!preferredChannel || signal > bestSignal) {
                     bestSignal = signal;
                     preferredChannel = static_cast<t_u16>(entry.channel);
+                    preferredRssi = normalizeRssiDbm(entry.rssi);
+                    preferredSecurity = classifyBssSecurity(entry);
                     bcopy(entry.mac_address, preferredBssid,
                           sizeof(preferredBssid));
                 }
             }
+            if (!preferredChannel && fallbackChannel) {
+                host->connectSelectedChannel = static_cast<t_u8>(fallbackChannel);
+                host->connectSelectedRssi = fallbackRssi;
+                host->connectSelectedSecurity = fallbackSecurity;
+                bcopy(fallbackBssid, host->connectSelectedBssid, sizeof(fallbackBssid));
+            }
         }
         IOLockUnlock(host->scanLock);
+        if (preferredChannel) {
+            host->connectSelectedChannel = static_cast<t_u8>(preferredChannel);
+            host->connectSelectedRssi = preferredRssi;
+            host->connectSelectedSecurity = preferredSecurity;
+            bcopy(preferredBssid, host->connectSelectedBssid, sizeof(preferredBssid));
+        }
     }
     if (phase == 9)
         foundBss = host->connectBss.param.ssid_bssid;
@@ -1046,6 +1347,14 @@ mlan_status completionEvent(t_void* value, pmlan_event event)
                 host->connectStatus = MLAN_STATUS_SUCCESS;
                 host->connectPending = 0;
                 bzero(host->connectPassphrase, sizeof(host->connectPassphrase));
+                bzero(host->activeSsid, sizeof(host->activeSsid));
+                host->activeSsidLength = host->connectSsidLength;
+                if (host->activeSsidLength > 0 && host->activeSsidLength <= MLAN_MAX_SSID_LENGTH)
+                    bcopy(host->connectSsid, host->activeSsid, host->activeSsidLength);
+                host->activeChannel = host->connectSelectedChannel;
+                host->activeRssi = host->connectSelectedRssi;
+                host->activeSecurity = host->connectSelectedSecurity;
+                bcopy(host->connectSelectedBssid, host->activeBssid, sizeof(host->activeBssid));
             }
             IOLockUnlock(host->connectLock);
         }
@@ -1056,7 +1365,17 @@ mlan_status completionEvent(t_void* value, pmlan_event event)
         if (host->connectLock) {
             bool retryOn2GHz = false;
             IOLockLock(host->connectLock);
-            if (host->connectPhase >= 9 && host->connectPhase <= 11) {
+            bzero(host->activeSsid, sizeof(host->activeSsid));
+            host->activeSsidLength = 0;
+            host->activeChannel = 0;
+            host->activeRssi = 0;
+            host->activeSecurity = 0;
+            bzero(host->activeBssid, sizeof(host->activeBssid));
+            if (host->disconnectPending != 0) {
+                host->connectPending = 0;
+                host->connectPhase = 0;
+                host->connectStatus = MLAN_STATUS_SUCCESS;
+            } else if (host->connectPhase >= 9 && host->connectPhase <= 11) {
                 host->connectPending = 0;
                 if (host->connectPhase == 10 &&
                     host->connectPrefer5Attempted &&
@@ -1109,11 +1428,13 @@ mlan_status completionIoctl(t_void* value, pmlan_ioctl_req request, mlan_status 
         host->scanPhase = 2;
         readResults = status == MLAN_STATUS_SUCCESS;
     } else if (request == &host->scanReadRequest && host->scanResultPhase == 1) {
-        if (status == MLAN_STATUS_SUCCESS)
-            host->scanCount = host->scanReadData.param.scan_resp.num_in_scan_table;
-        else
-            host->scanStatus = static_cast<t_u32>(status);
         host->scanResultPhase = 2;
+        if (status == MLAN_STATUS_SUCCESS) {
+            host->scanCount = host->scanReadData.param.scan_resp.num_in_scan_table;
+            snapshotScanResultsLocked(host);
+        } else {
+            host->scanStatus = static_cast<t_u32>(status);
+        }
         connectAdvanced = true;
     }
     IOLockUnlock(host->scanLock);
@@ -1125,6 +1446,25 @@ mlan_status completionIoctl(t_void* value, pmlan_ioctl_req request, mlan_status 
         thread_call_enter(host->connectCall);
     if (request == &host->connectRequest)
         finishConnectStep(host, status, host->connectRequestPhase);
+    if (request == &host->disconnectRequest && host->connectLock) {
+        IOLockLock(host->connectLock);
+        host->disconnectPending = 0;
+        host->connectStatus = static_cast<t_u32>(status);
+        if (status == MLAN_STATUS_SUCCESS) {
+            __atomic_store_n(&host->associated, 0U, __ATOMIC_RELEASE);
+            bzero(host->activeSsid, sizeof(host->activeSsid));
+            host->activeSsidLength = 0;
+            host->activeChannel = 0;
+            host->activeRssi = 0;
+            host->activeSecurity = 0;
+            bzero(host->activeBssid, sizeof(host->activeBssid));
+            if (host->connectPhase == 11 || host->connectPhase == 12)
+                host->connectPhase = 0;
+        }
+        IOLockUnlock(host->connectLock);
+        if (!isShuttingDown(host) && host->networkCall)
+            thread_call_enter(host->networkCall);
+    }
     return MLAN_STATUS_SUCCESS;
 }
 mlan_status vdllData(t_void*, t_u32, t_u8*) { return MLAN_STATUS_FAILURE; }
@@ -1186,6 +1526,24 @@ Context* registerCore(MarvellW8897Controller* controller)
     if (!host) return nullptr;
     bzero(host, sizeof(*host));
     host->controller = controller;
+    if (!initializeAtomicPool(host)) {
+        destroyAtomicPool(host);
+        IOFree(host, sizeof(*host));
+        return nullptr;
+    }
+    host->deferredFreeLock = IOSimpleLockAlloc();
+    if (host->deferredFreeLock)
+        // ONCE serializes re-submissions and lets cancel_wait wait for the
+        // active call even when another invocation was pending at shutdown.
+        host->deferredFreeCall = thread_call_allocate_with_options(
+            deferredFreeCallFired, host, THREAD_CALL_PRIORITY_HIGH,
+            THREAD_CALL_OPTIONS_ONCE);
+    if (!host->deferredFreeLock || !host->deferredFreeCall) {
+        destroyDeferredFrees(host);
+        destroyAtomicPool(host);
+        IOFree(host, sizeof(*host));
+        return nullptr;
+    }
     host->mappingLock = IOLockAlloc();
     host->infoLock = IOLockAlloc();
     host->scanLock = IOLockAlloc();
@@ -1195,6 +1553,8 @@ Context* registerCore(MarvellW8897Controller* controller)
         if (host->scanLock) IOLockFree(host->scanLock);
         if (host->infoLock) IOLockFree(host->infoLock);
         if (host->mappingLock) IOLockFree(host->mappingLock);
+        destroyDeferredFrees(host);
+        destroyAtomicPool(host);
         IOFree(host, sizeof(*host));
         return nullptr;
     }
@@ -1222,6 +1582,8 @@ Context* registerCore(MarvellW8897Controller* controller)
         IOLockFree(host->scanLock);
         IOLockFree(host->infoLock);
         IOLockFree(host->mappingLock);
+        destroyDeferredFrees(host);
+        destroyAtomicPool(host);
         IOFree(host, sizeof(*host));
         return nullptr;
     }
@@ -1334,7 +1696,8 @@ Context* registerCore(MarvellW8897Controller* controller)
         IOLockFree(host->infoLock);
         IOLockFree(host->scanLock);
         IOLockFree(host->connectLock);
-        IOFree(host, sizeof(*host));
+        destroyDeferredFrees(host);
+        if (destroyAtomicPool(host)) IOFree(host, sizeof(*host));
         return nullptr;
     }
     IOLog("MarvellW8897: NXP MLAN PCIe 8897 core registered\n");
@@ -1372,7 +1735,8 @@ void unregisterCore(Context* host)
     IOLockFree(host->infoLock);
     IOLockFree(host->scanLock);
     IOLockFree(host->connectLock);
-    IOFree(host, sizeof(*host));
+    destroyDeferredFrees(host);
+    if (destroyAtomicPool(host)) IOFree(host, sizeof(*host));
 }
 
 unsigned startFirmware(Context* host, bool msiInterrupt)
@@ -1515,6 +1879,19 @@ bool getScanStatus(Context* host, unsigned long long out[4])
     return true;
 }
 
+bool getScanResults(Context* host, MarvellW8897Wifi::ScanResultList& out)
+{
+    bzero(&out, sizeof(out));
+    if (!host || !host->scanLock) return false;
+    IOLockLock(host->scanLock);
+    bcopy(&host->cachedScanResults, &out, sizeof(out));
+    out.totalBssCount = host->scanCount;
+    out.scanPhase = host->scanPhase;
+    out.resultPhase = host->scanResultPhase;
+    IOLockUnlock(host->scanLock);
+    return true;
+}
+
 unsigned requestConnect(Context* host, const unsigned char* ssid, unsigned ssidLength,
                         const unsigned char* passphrase, unsigned passphraseLength)
 {
@@ -1529,7 +1906,8 @@ unsigned requestConnect(Context* host, const unsigned char* ssid, unsigned ssidL
         return 2;
 
     IOLockLock(host->connectLock);
-    if ((host->connectPhase >= 1 && host->connectPhase <= 10) ||
+    if (host->disconnectPending != 0 ||
+        (host->connectPhase >= 1 && host->connectPhase <= 10) ||
         __atomic_load_n(&host->associated, __ATOMIC_ACQUIRE) != 0) {
         IOLockUnlock(host->connectLock);
         return 1;
@@ -1546,6 +1924,11 @@ unsigned requestConnect(Context* host, const unsigned char* ssid, unsigned ssidL
     host->connectPending = 0;
     host->connectPrefer5Attempted = false;
     host->connectPrefer5Disabled = false;
+    host->connectSelectedChannel = 0;
+    host->connectSelectedRssi = 0;
+    host->connectSelectedSecurity = passphraseLength
+        ? MarvellW8897Wifi::kSecurityWpa2 : MarvellW8897Wifi::kSecurityOpen;
+    bzero(host->connectSelectedBssid, sizeof(host->connectSelectedBssid));
     IOLockUnlock(host->connectLock);
 
     const unsigned scan = requestScan(host, ssid, ssidLength);
@@ -1568,6 +1951,109 @@ bool getConnectStatus(Context* host, unsigned long long out[4])
     out[1] = host->connectStatus;
     out[2] = host->connectPending;
     out[3] = __atomic_load_n(&host->associated, __ATOMIC_ACQUIRE);
+    IOLockUnlock(host->connectLock);
+    return true;
+}
+
+unsigned requestDisconnect(Context* host)
+{
+    if (!host || !host->adapter || !host->connectLock || isShuttingDown(host) ||
+        __atomic_load_n(&host->initComplete, __ATOMIC_ACQUIRE) == 0 ||
+        __atomic_load_n(&host->initStatus, __ATOMIC_ACQUIRE) != MLAN_STATUS_SUCCESS)
+        return 2;
+
+    IOLockLock(host->connectLock);
+    if (host->disconnectPending != 0 ||
+        (host->connectPhase >= 1 && host->connectPhase <= 9)) {
+        IOLockUnlock(host->connectLock);
+        return 1;
+    }
+    const bool needDeauth = __atomic_load_n(&host->associated, __ATOMIC_ACQUIRE) != 0 ||
+                            host->connectPhase == 10;
+    if (!needDeauth) {
+        host->connectPhase = 0;
+        host->connectStatus = MLAN_STATUS_SUCCESS;
+        host->connectPending = 0;
+        bzero(host->activeSsid, sizeof(host->activeSsid));
+        host->activeSsidLength = 0;
+        host->activeChannel = 0;
+        host->activeRssi = 0;
+        host->activeSecurity = 0;
+        bzero(host->activeBssid, sizeof(host->activeBssid));
+        IOLockUnlock(host->connectLock);
+        return 0;
+    }
+
+    host->disconnectPending = 1;
+    host->connectPhase = 0;
+    host->connectPending = 0;
+    host->connectStatus = MLAN_STATUS_PENDING;
+    bzero(host->connectPassphrase, sizeof(host->connectPassphrase));
+    bzero(&host->disconnectRequest, sizeof(host->disconnectRequest));
+    bzero(&host->disconnectBss, sizeof(host->disconnectBss));
+    host->disconnectBss.sub_command = MLAN_OID_BSS_STOP;
+    // Reason code 3: Deauthenticated because sending STA is leaving BSS.
+    host->disconnectBss.param.deauth_param.reason_code = 3;
+    host->disconnectRequest.bss_index = 0;
+    host->disconnectRequest.req_id = MLAN_IOCTL_BSS;
+    host->disconnectRequest.action = MLAN_ACT_SET;
+    host->disconnectRequest.pbuf = reinterpret_cast<t_u8*>(&host->disconnectBss);
+    host->disconnectRequest.buf_len = sizeof(host->disconnectBss);
+    IOLockUnlock(host->connectLock);
+
+    if (host->connectTimeoutCall)
+        thread_call_cancel(host->connectTimeoutCall);
+
+    const mlan_status status = mlan_ioctl(host->adapter, &host->disconnectRequest);
+    if (status == MLAN_STATUS_PENDING) {
+        thread_call_enter(host->mainCall);
+        return 0;
+    }
+
+    IOLockLock(host->connectLock);
+    host->disconnectPending = 0;
+    host->connectStatus = static_cast<t_u32>(status);
+    if (status == MLAN_STATUS_SUCCESS) {
+        __atomic_store_n(&host->associated, 0U, __ATOMIC_RELEASE);
+        bzero(host->activeSsid, sizeof(host->activeSsid));
+        host->activeSsidLength = 0;
+        host->activeChannel = 0;
+        host->activeRssi = 0;
+        host->activeSecurity = 0;
+        bzero(host->activeBssid, sizeof(host->activeBssid));
+    }
+    IOLockUnlock(host->connectLock);
+    if (status == MLAN_STATUS_SUCCESS && !isShuttingDown(host) && host->networkCall)
+        thread_call_enter(host->networkCall);
+    return status == MLAN_STATUS_SUCCESS ? 0 : 3;
+}
+
+bool getConnectionInfo(Context* host, MarvellW8897Wifi::ConnectionInfo& out)
+{
+    bzero(&out, sizeof(out));
+    if (!host || !host->connectLock) return false;
+    IOLockLock(host->connectLock);
+    const t_u32 assoc = __atomic_load_n(&host->associated, __ATOMIC_ACQUIRE);
+    out.associated = assoc;
+    out.connectPhase = host->connectPhase;
+    out.disconnectPending = host->disconnectPending;
+    out.mlanStatus = host->connectStatus;
+    if (assoc != 0 && host->activeSsidLength > 0 && host->activeSsidLength <= MLAN_MAX_SSID_LENGTH) {
+        out.ssidLength = static_cast<uint8_t>(host->activeSsidLength);
+        out.channel = host->activeChannel;
+        out.rssi = host->activeRssi;
+        out.security = host->activeSecurity;
+        bcopy(host->activeBssid, out.bssid, sizeof(out.bssid));
+        bcopy(host->activeSsid, out.ssid, host->activeSsidLength);
+    } else if (host->connectPhase >= 1 && host->connectPhase <= 10 &&
+               host->connectSsidLength > 0 && host->connectSsidLength <= MLAN_MAX_SSID_LENGTH) {
+        out.ssidLength = static_cast<uint8_t>(host->connectSsidLength);
+        out.channel = host->connectSelectedChannel;
+        out.rssi = host->connectSelectedRssi;
+        out.security = host->connectSelectedSecurity;
+        bcopy(host->connectSelectedBssid, out.bssid, sizeof(out.bssid));
+        bcopy(host->connectSsid, out.ssid, host->connectSsidLength);
+    }
     IOLockUnlock(host->connectLock);
     return true;
 }

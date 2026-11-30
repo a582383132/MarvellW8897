@@ -30,6 +30,9 @@ enum {
     kMarvellMethodGetMlanScanStatus = 14,
     kMarvellMethodRequestMlanConnect = 15,
     kMarvellMethodGetMlanConnectStatus = 16,
+    kMarvellMethodRequestMlanDisconnect = 17,
+    kMarvellMethodGetMlanScanResults = 18,
+    kMarvellMethodGetMlanConnectionInfo = 19,
     kMarvellMethodCount
 };
 
@@ -107,6 +110,15 @@ public:
     static IOReturn sGetMlanConnectStatus(MarvellW8897UserClient* target,
                                           void* ref,
                                           IOExternalMethodArguments* args);
+    static IOReturn sRequestMlanDisconnect(MarvellW8897UserClient* target,
+                                           void* ref,
+                                           IOExternalMethodArguments* args);
+    static IOReturn sGetMlanScanResults(MarvellW8897UserClient* target,
+                                        void* ref,
+                                        IOExternalMethodArguments* args);
+    static IOReturn sGetMlanConnectionInfo(MarvellW8897UserClient* target,
+                                           void* ref,
+                                           IOExternalMethodArguments* args);
 };
 
 #endif

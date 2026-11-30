@@ -3,6 +3,7 @@
 #ifndef MARVELL_W8897_MLAN_HOST_HPP
 #define MARVELL_W8897_MLAN_HOST_HPP
 #include <sys/kpi_mbuf.h>
+#include "MarvellW8897WifiTypes.hpp"
 
 class MarvellW8897Controller;
 
@@ -24,11 +25,14 @@ bool sendEthernetFrame(Context* context, mbuf_t packet, unsigned length);
 // the number of BSS entries obtained from a separate persistent GET request.
 unsigned requestScan(Context* context, const unsigned char* ssid, unsigned length);
 bool getScanStatus(Context* context, unsigned long long out[4]);
+bool getScanResults(Context* context, MarvellW8897Wifi::ScanResultList& out);
 // Manual open or WPA2-PSK/CCMP association, using the 8897 embedded supplicant.
 // Passphrase length is 0 for open or 8-63 bytes for WPA2-PSK.
 unsigned requestConnect(Context* context, const unsigned char* ssid, unsigned ssidLength,
                         const unsigned char* passphrase, unsigned passphraseLength);
 bool getConnectStatus(Context* context, unsigned long long out[4]);
+unsigned requestDisconnect(Context* context);
+bool getConnectionInfo(Context* context, MarvellW8897Wifi::ConnectionInfo& out);
 
 } // namespace MarvellW8897MlanHost
 #endif

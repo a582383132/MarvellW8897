@@ -131,6 +131,27 @@ static const IOExternalMethodDispatch gDispatchTable[kMarvellMethodCount] = {
         0,
         4,
         0
+    },
+    { // explicit deauthenticate / disconnect, root only
+        (IOExternalMethodAction)&MarvellW8897UserClient::sRequestMlanDisconnect,
+        0,
+        0,
+        0,
+        0
+    },
+    { // cached deduplicated scan result entries
+        (IOExternalMethodAction)&MarvellW8897UserClient::sGetMlanScanResults,
+        0,
+        0,
+        0,
+        sizeof(MarvellW8897Wifi::ScanResultList)
+    },
+    { // current association info (SSID, channel, RSSI, BSSID, security)
+        (IOExternalMethodAction)&MarvellW8897UserClient::sGetMlanConnectionInfo,
+        0,
+        0,
+        0,
+        sizeof(MarvellW8897Wifi::ConnectionInfo)
     }
 };
 
@@ -231,6 +252,8 @@ IOReturn MarvellW8897UserClient::sReadReg32FromBar(MarvellW8897UserClient* targe
                                                    void*,
                                                    IOExternalMethodArguments* args)
 {
+    if (clientHasPrivilege(target->fTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
     const uint32_t barIndex = static_cast<uint32_t>(args->scalarInput[0]);
     const uint32_t offset = static_cast<uint32_t>(args->scalarInput[1]);
 
@@ -248,6 +271,8 @@ IOReturn MarvellW8897UserClient::sWriteReg32ToBar(MarvellW8897UserClient* target
                                                   void*,
                                                   IOExternalMethodArguments* args)
 {
+    if (clientHasPrivilege(target->fTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
     const uint32_t barIndex = static_cast<uint32_t>(args->scalarInput[0]);
     const uint32_t offset = static_cast<uint32_t>(args->scalarInput[1]);
     const uint32_t value  = static_cast<uint32_t>(args->scalarInput[2]);
@@ -279,6 +304,8 @@ IOReturn MarvellW8897UserClient::sWriteReg32ToBarWithFlush(MarvellW8897UserClien
                                                            void*,
                                                            IOExternalMethodArguments* args)
 {
+    if (clientHasPrivilege(target->fTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
     const uint32_t barIndex = static_cast<uint32_t>(args->scalarInput[0]);
     const uint32_t offset = static_cast<uint32_t>(args->scalarInput[1]);
     const uint32_t value  = static_cast<uint32_t>(args->scalarInput[2]);
@@ -427,5 +454,37 @@ IOReturn MarvellW8897UserClient::sGetMlanConnectStatus(MarvellW8897UserClient* t
     if (!target->fOwner->getMlanConnectStatus(status)) return kIOReturnError;
     for (unsigned i = 0; i < 4; ++i) args->scalarOutput[i] = status[i];
     args->scalarOutputCount = 4;
+    return kIOReturnSuccess;
+}
+
+IOReturn MarvellW8897UserClient::sRequestMlanDisconnect(MarvellW8897UserClient* target,
+                                                        void*, IOExternalMethodArguments*)
+{
+    if (clientHasPrivilege(target->fTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
+    return target->fOwner->requestMlanDisconnect();
+}
+
+IOReturn MarvellW8897UserClient::sGetMlanScanResults(MarvellW8897UserClient* target,
+                                                     void*, IOExternalMethodArguments* args)
+{
+    if (!args->structureOutput ||
+        args->structureOutputSize != sizeof(MarvellW8897Wifi::ScanResultList))
+        return kIOReturnBadArgument;
+    auto* results = static_cast<MarvellW8897Wifi::ScanResultList*>(args->structureOutput);
+    if (!target->fOwner->getMlanScanResults(*results)) return kIOReturnError;
+    args->structureOutputSize = sizeof(MarvellW8897Wifi::ScanResultList);
+    return kIOReturnSuccess;
+}
+
+IOReturn MarvellW8897UserClient::sGetMlanConnectionInfo(MarvellW8897UserClient* target,
+                                                        void*, IOExternalMethodArguments* args)
+{
+    if (!args->structureOutput ||
+        args->structureOutputSize != sizeof(MarvellW8897Wifi::ConnectionInfo))
+        return kIOReturnBadArgument;
+    auto* info = static_cast<MarvellW8897Wifi::ConnectionInfo*>(args->structureOutput);
+    if (!target->fOwner->getMlanConnectionInfo(*info)) return kIOReturnError;
+    args->structureOutputSize = sizeof(MarvellW8897Wifi::ConnectionInfo);
     return kIOReturnSuccess;
 }

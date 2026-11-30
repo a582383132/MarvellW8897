@@ -1,8 +1,10 @@
 #include "../Contents/MacOS/MarvellW8897FirmwareProtocol.hpp"
 #include "../Contents/MacOS/MarvellW8897FirmwareImage.hpp"
+#include "../Contents/MacOS/MarvellW8897WifiTypes.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <vector>
@@ -21,6 +23,52 @@ constexpr unsigned kScanSelector = 13;
 constexpr unsigned kScanStatusSelector = 14;
 constexpr unsigned kConnectSelector = 15;
 constexpr unsigned kConnectStatusSelector = 16;
+constexpr unsigned kDisconnectSelector = 17;
+constexpr unsigned kScanResultsSelector = 18;
+constexpr unsigned kConnectionInfoSelector = 19;
+
+const char* securityName(uint8_t sec)
+{
+    switch (sec) {
+    case MarvellW8897Wifi::kSecurityOpen: return "Open";
+    case MarvellW8897Wifi::kSecurityWep: return "WEP";
+    case MarvellW8897Wifi::kSecurityWpa: return "WPA";
+    case MarvellW8897Wifi::kSecurityWpa2: return "WPA2";
+    case MarvellW8897Wifi::kSecurityWpaWpa2: return "WPA/WPA2";
+    default: return "Unknown";
+    }
+}
+
+void printJsonEscaped(const uint8_t* bytes, size_t len)
+{
+    std::cout << '"';
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = bytes[i];
+        if (c == '"') std::cout << "\\\"";
+        else if (c == '\\') std::cout << "\\\\";
+        else if (c == '\b') std::cout << "\\b";
+        else if (c == '\f') std::cout << "\\f";
+        else if (c == '\n') std::cout << "\\n";
+        else if (c == '\r') std::cout << "\\r";
+        else if (c == '\t') std::cout << "\\t";
+        else if (c < 0x20) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+            std::cout << buf;
+        } else {
+            std::cout << static_cast<char>(c);
+        }
+    }
+    std::cout << '"';
+}
+
+std::string formatBssid(const uint8_t bssid[6])
+{
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                  bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+    return std::string(buf);
+}
 struct ScanInput {
     uint32_t ssidLength;
     uint8_t ssid[32];
@@ -101,7 +149,11 @@ bool findInterface(io_registry_entry_t entry, std::string& name, unsigned depth)
     while (!found && (child = IOIteratorNext(children)) != IO_OBJECT_NULL) {
         if (IOObjectConformsTo(child, "IONetworkInterface")) {
             CFTypeRef property = IORegistryEntryCreateCFProperty(
-                child, CFSTR("IOBSDName"), kCFAllocatorDefault, 0);
+                child, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
+            if (!property) {
+                property = IORegistryEntryCreateCFProperty(
+                    child, CFSTR("IOBSDName"), kCFAllocatorDefault, 0);
+            }
             if (property) {
                 if (CFGetTypeID(property) == CFStringGetTypeID()) {
                     char device[32] = {};
@@ -127,9 +179,16 @@ int main(int argc, char** argv)
 {
     const bool statusOnly = argc == 2 && std::strcmp(argv[1], "--status") == 0;
     const bool scanStatusOnly = argc == 2 && std::strcmp(argv[1], "--scan-status") == 0;
+    const bool scanResultsText = argc == 2 && std::strcmp(argv[1], "--scan-results") == 0;
+    const bool scanResultsJson = argc == 2 && std::strcmp(argv[1], "--scan-results-json") == 0;
+    const bool scanResultsOnly = scanResultsText || scanResultsJson;
     const bool scanOnly = (argc == 2 || argc == 3) &&
                           std::strcmp(argv[1], "--scan") == 0;
     const bool connectStatusOnly = argc == 2 && std::strcmp(argv[1], "--connect-status") == 0;
+    const bool connInfoText = argc == 2 && std::strcmp(argv[1], "--connection-info") == 0;
+    const bool connInfoJson = argc == 2 && std::strcmp(argv[1], "--connection-info-json") == 0;
+    const bool connInfoOnly = connInfoText || connInfoJson;
+    const bool disconnectOnly = argc == 2 && std::strcmp(argv[1], "--disconnect") == 0;
     const bool interfaceOnly = argc == 2 && std::strcmp(argv[1], "--interface") == 0;
     const bool connectWpa2 = argc == 3 && std::strcmp(argv[1], "--connect") == 0;
     const bool connectOpen = argc == 3 && std::strcmp(argv[1], "--connect-open") == 0;
@@ -138,23 +197,27 @@ int main(int argc, char** argv)
     const bool registerCore = startCore ||
         (argc == 3 && std::strcmp(argv[1], "--register-core") == 0);
     const bool uploadOnly = argc == 2 && argv[1][0] != '-';
-    if (!statusOnly && !scanStatusOnly && !scanOnly && !connectStatusOnly &&
-        !interfaceOnly &&
-        !connectOnly && !uploadOnly && !registerCore) {
+    if (!statusOnly && !scanStatusOnly && !scanResultsOnly && !scanOnly &&
+        !connectStatusOnly && !connInfoOnly && !disconnectOnly &&
+        !interfaceOnly && !connectOnly && !uploadOnly && !registerCore) {
         std::cerr << "usage: sudo marvell_fwupload [--register-core|--start-core] /path/to/pcie8897_uapsta.bin\n"
                   << "       marvell_fwupload --status\n"
                   << "       sudo marvell_fwupload --scan [SSID]\n"
                   << "       marvell_fwupload --scan-status\n"
+                  << "       marvell_fwupload --scan-results | --scan-results-json\n"
                   << "       sudo marvell_fwupload --connect SSID\n"
                   << "       sudo marvell_fwupload --connect-open SSID\n"
+                  << "       sudo marvell_fwupload --disconnect\n"
                   << "       marvell_fwupload --connect-status\n"
+                  << "       marvell_fwupload --connection-info | --connection-info-json\n"
                   << "       marvell_fwupload --interface\n";
         return 2;
     }
 
     std::vector<uint8_t> image;
-    if (!statusOnly && !scanStatusOnly && !scanOnly &&
-        !connectStatusOnly && !interfaceOnly && !connectOnly &&
+    if (!statusOnly && !scanStatusOnly && !scanResultsOnly && !scanOnly &&
+        !connectStatusOnly && !connInfoOnly && !disconnectOnly &&
+        !interfaceOnly && !connectOnly &&
         !readFirmware(argv[registerCore ? 2 : 1], image)) {
         std::cerr << "firmware file is missing or does not match the verified Surface image\n";
         return 2;
@@ -240,6 +303,120 @@ int main(int argc, char** argv)
                   << " mlanStatus=" << connectStatus[1]
                   << " commandPending=" << connectStatus[2]
                   << " associated=" << connectStatus[3] << "\n";
+        return 0;
+    }
+
+    if (disconnectOnly) {
+        kr = IOConnectCallMethod(connection, kDisconnectSelector,
+                                 nullptr, 0, nullptr, 0,
+                                 nullptr, nullptr, nullptr, nullptr);
+        IOServiceClose(connection);
+        if (kr == kIOReturnUnsupported) {
+            std::cerr << "driver does not support disconnect (requires MarvellW8897 >= 1.0.3)\n";
+            return 3;
+        }
+        if (kr != KERN_SUCCESS) {
+            std::cerr << "MLAN disconnect request failed: " << kr << "\n";
+            return 1;
+        }
+        std::cout << "disconnect requested\n";
+        return 0;
+    }
+
+    if (scanResultsOnly) {
+        MarvellW8897Wifi::ScanResultList results {};
+        size_t outputSize = sizeof(results);
+        kr = IOConnectCallMethod(connection, kScanResultsSelector,
+                                 nullptr, 0, nullptr, 0,
+                                 nullptr, nullptr, &results, &outputSize);
+        IOServiceClose(connection);
+        if (kr == kIOReturnUnsupported) {
+            std::cerr << "driver does not support scan results (requires MarvellW8897 >= 1.0.3)\n";
+            return 3;
+        }
+        if (kr != KERN_SUCCESS || outputSize != sizeof(results)) {
+            std::cerr << "cannot read scan results: " << kr << "\n";
+            return 1;
+        }
+        const uint32_t n = results.count <= MarvellW8897Wifi::kMaxScanResultEntries
+            ? results.count : MarvellW8897Wifi::kMaxScanResultEntries;
+        if (scanResultsJson) {
+            std::cout << "{\"scanPhase\":" << results.scanPhase
+                      << ",\"resultPhase\":" << results.resultPhase
+                      << ",\"totalBssCount\":" << results.totalBssCount
+                      << ",\"networks\":[";
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto& e = results.entries[i];
+                const size_t len = e.ssidLength <= 32 ? e.ssidLength : 32;
+                if (i) std::cout << ",";
+                std::cout << "{\"ssid\":";
+                printJsonEscaped(e.ssid, len);
+                std::cout << ",\"rssi\":" << static_cast<int>(e.rssi)
+                          << ",\"channel\":" << static_cast<unsigned>(e.channel)
+                          << ",\"security\":" << static_cast<unsigned>(e.security)
+                          << ",\"securityName\":\"" << securityName(e.security) << "\""
+                          << ",\"bandFlags\":" << static_cast<unsigned>(e.bandFlags)
+                          << ",\"has5G\":" << ((e.bandFlags & MarvellW8897Wifi::kBand5GHz) ? "true" : "false")
+                          << ",\"has24G\":" << ((e.bandFlags & MarvellW8897Wifi::kBand24GHz) ? "true" : "false")
+                          << ",\"bssid\":\"" << formatBssid(e.bssid) << "\""
+                          << ",\"ageInSecs\":" << e.ageInSecs << "}";
+            }
+            std::cout << "]}\n";
+        } else {
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto& e = results.entries[i];
+                const size_t len = e.ssidLength <= 32 ? e.ssidLength : 32;
+                std::string ssid(reinterpret_cast<const char*>(e.ssid), len);
+                std::cout << ssid << "\t"
+                          << static_cast<int>(e.rssi) << " dBm\tch "
+                          << static_cast<unsigned>(e.channel) << "\t"
+                          << ((e.bandFlags & MarvellW8897Wifi::kBand5GHz) ? "5G" : "2.4G") << "\t"
+                          << securityName(e.security) << "\t"
+                          << formatBssid(e.bssid) << "\n";
+            }
+        }
+        return 0;
+    }
+
+    if (connInfoOnly) {
+        MarvellW8897Wifi::ConnectionInfo info {};
+        size_t outputSize = sizeof(info);
+        kr = IOConnectCallMethod(connection, kConnectionInfoSelector,
+                                 nullptr, 0, nullptr, 0,
+                                 nullptr, nullptr, &info, &outputSize);
+        IOServiceClose(connection);
+        if (kr == kIOReturnUnsupported) {
+            std::cerr << "driver does not support connection info (requires MarvellW8897 >= 1.0.3)\n";
+            return 3;
+        }
+        if (kr != KERN_SUCCESS || outputSize != sizeof(info)) {
+            std::cerr << "cannot read connection info: " << kr << "\n";
+            return 1;
+        }
+        const size_t len = info.ssidLength <= 32 ? info.ssidLength : 32;
+        if (connInfoJson) {
+            std::cout << "{\"associated\":" << (info.associated ? "true" : "false")
+                      << ",\"connectPhase\":" << info.connectPhase
+                      << ",\"disconnectPending\":" << (info.disconnectPending ? "true" : "false")
+                      << ",\"mlanStatus\":" << info.mlanStatus
+                      << ",\"ssid\":";
+            printJsonEscaped(info.ssid, len);
+            std::cout << ",\"channel\":" << static_cast<unsigned>(info.channel)
+                      << ",\"rssi\":" << static_cast<int>(info.rssi)
+                      << ",\"security\":" << static_cast<unsigned>(info.security)
+                      << ",\"securityName\":\"" << securityName(info.security) << "\""
+                      << ",\"bssid\":\"" << formatBssid(info.bssid) << "\"}\n";
+        } else {
+            std::string ssid(reinterpret_cast<const char*>(info.ssid), len);
+            std::cout << "associated=" << info.associated
+                      << " connectPhase=" << info.connectPhase
+                      << " disconnectPending=" << info.disconnectPending
+                      << " ssid=" << ssid
+                      << " channel=" << static_cast<unsigned>(info.channel)
+                      << " rssi=" << static_cast<int>(info.rssi)
+                      << " security=" << securityName(info.security)
+                      << " bssid=" << formatBssid(info.bssid) << "\n";
+        }
         return 0;
     }
 

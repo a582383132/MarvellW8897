@@ -9,7 +9,7 @@
   <key>CFBundleExecutable</key>
   <string>MarvellW8897Kext</string>
   <key>CFBundleVersion</key>
-  <string>1.0.0</string>
+  <string>1.0.3</string>
   <key>CFBundlePackageType</key>
   <string>KEXT</string>
   <key>CFBundleDevelopmentRegion</key>

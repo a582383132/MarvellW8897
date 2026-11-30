@@ -15,7 +15,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterrupts.h>
 #include <IOKit/network/IONetworkMedium.h>
-#include <IOKit/network/IOOutputQueue.h>
+#include <IOKit/network/IOBasicOutputQueue.h>
 #include <kern/task.h>
 #include <kern/clock.h>
 #include <kern/kern_types.h>
@@ -152,6 +152,12 @@ private:
 #define super IOEthernetController
 OSDefineMetaClassAndStructors(MarvellW8897Controller, IOEthernetController)
 
+IOOutputQueue* MarvellW8897Controller::createOutputQueue()
+{
+    // Serialize MLAN submissions independently of receive and link-state updates.
+    return IOBasicOutputQueue::withTarget(this, 256);
+}
+
 void MarvellW8897Controller::releaseMappedBars()
 {
     MarvellW8897PciBars::release(fPciBarState);
@@ -181,6 +187,10 @@ bool MarvellW8897Controller::start(IOService* provider)
     }
 
     IOLog("MarvellW8897: start() called\n");
+
+    // The superclass permits a missing queue and then calls outputPacket
+    // directly. Teardown here relies on a queue with a single consumer.
+    if (!getOutputQueue()) return false;
 
     fPCIDevice = OSDynamicCast(IOPCIDevice, provider);
     if (!fPCIDevice) {
@@ -341,6 +351,12 @@ void MarvellW8897Controller::stop(IOService* provider)
         interface = __atomic_exchange_n(&fNetworkInterface, nullptr,
                                         __ATOMIC_ACQ_REL);
         IOLockUnlock(fNetworkLock);
+    }
+    // Drain TX before detaching the interface or unregistering MLAN. The
+    // output action can finish without acquiring the network lock.
+    if (auto* queue = getOutputQueue()) {
+        queue->stop();
+        queue->flush();
     }
     if (interface) {
         setLinkStatus(kIONetworkLinkValid);
@@ -708,7 +724,9 @@ IOReturn MarvellW8897Controller::startMlanFirmware()
 bool MarvellW8897Controller::getMlanCoreStatus(uint64_t out[6])
 {
     if (!out || !fFirmwareLock) return false;
-    setProperty("MarvellTxLockDrops", __atomic_load_n(&fTxLockDrops, __ATOMIC_RELAXED), 64);
+    auto* queue = OSDynamicCast(IOBasicOutputQueue, getOutputQueue());
+    if (queue) setProperty("MarvellTxQueueDrops", queue->getDropCount(), 32);
+    setProperty("MarvellTxSubmitFailures", __atomic_load_n(&fTxSubmitFailures, __ATOMIC_RELAXED), 64);
     setProperty("MarvellRxLockDrops", __atomic_load_n(&fRxLockDrops, __ATOMIC_RELAXED), 64);
     IOLockLock(fFirmwareLock);
     if (!fMlanContext) {
@@ -759,6 +777,20 @@ bool MarvellW8897Controller::getMlanScanStatus(uint64_t out[4])
     return ok;
 }
 
+bool MarvellW8897Controller::getMlanScanResults(MarvellW8897Wifi::ScanResultList& out)
+{
+    bzero(&out, sizeof(out));
+    if (!fFirmwareLock) return false;
+    IOLockLock(fFirmwareLock);
+    if (!fMlanContext) {
+        IOLockUnlock(fFirmwareLock);
+        return true;
+    }
+    const bool ok = MarvellW8897MlanHost::getScanResults(fMlanContext, out);
+    IOLockUnlock(fFirmwareLock);
+    return ok;
+}
+
 IOReturn MarvellW8897Controller::requestMlanConnect(
     const uint8_t* ssid, uint32_t ssidLength,
     const uint8_t* passphrase, uint32_t passphraseLength)
@@ -801,6 +833,39 @@ bool MarvellW8897Controller::getMlanConnectStatus(uint64_t out[4])
     return ok;
 }
 
+IOReturn MarvellW8897Controller::requestMlanDisconnect()
+{
+    if (!fFirmwareLock) return kIOReturnNotReady;
+    IOLockLock(fFirmwareLock);
+    if (!fMlanContext || !fMlanInitStarted ||
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(fFirmwareLock);
+        return kIOReturnNotReady;
+    }
+    const unsigned status = MarvellW8897MlanHost::requestDisconnect(fMlanContext);
+    IOLockUnlock(fFirmwareLock);
+    switch (status) {
+    case 0: return kIOReturnSuccess;
+    case 1: return kIOReturnBusy;
+    case 2: return kIOReturnNotReady;
+    default: return kIOReturnError;
+    }
+}
+
+bool MarvellW8897Controller::getMlanConnectionInfo(MarvellW8897Wifi::ConnectionInfo& out)
+{
+    bzero(&out, sizeof(out));
+    if (!fFirmwareLock) return false;
+    IOLockLock(fFirmwareLock);
+    if (!fMlanContext) {
+        IOLockUnlock(fFirmwareLock);
+        return true;
+    }
+    const bool ok = MarvellW8897MlanHost::getConnectionInfo(fMlanContext, out);
+    IOLockUnlock(fFirmwareLock);
+    return ok;
+}
+
 void MarvellW8897Controller::mlanCoreReady(const uint8_t mac[6], bool associated)
 {
     if (!mac || !fNetworkLock) return;
@@ -832,6 +897,7 @@ void MarvellW8897Controller::mlanCoreReady(const uint8_t mac[6], bool associated
                 __atomic_store_n(&fNetworkInterface, ethernet, __ATOMIC_RELEASE);
                 setCurrentMedium(automatic);
                 // Matching may call enable(), so publish our pointer first.
+                getOutputQueue()->start();
                 ethernet->registerService();
                 IOLog("MarvellW8897: Ethernet-style Wi-Fi interface attached\n");
             } else {
@@ -887,23 +953,15 @@ UInt32 MarvellW8897Controller::outputPacket(mbuf_t packet, void*)
 {
     if (!packet) return kIOReturnOutputDropped;
     const size_t length = mbuf_pkthdr_len(packet);
-    if (length < 14 || length > 1514 || !fNetworkLock) {
-        freePacket(packet);
-        return kIOReturnOutputDropped;
-    }
-    if (!IOLockTryLock(fNetworkLock)) {
-        __atomic_fetch_add(&fTxLockDrops, 1ULL, __ATOMIC_RELAXED);
-        freePacket(packet);
-        return kIOReturnOutputDropped;
-    }
     bool sent = false;
-    if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&fNetworkEnabled, __ATOMIC_ACQUIRE) &&
-        fLinkAssociated && fMlanContext) {
+    if (length >= 14 && length <= 1514 &&
+        !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&fNetworkEnabled, __ATOMIC_ACQUIRE)) {
+        // sendEthernetFrame checks the firmware's atomic association state.
         sent = MarvellW8897MlanHost::sendEthernetFrame(
             fMlanContext, packet, static_cast<unsigned>(length));
+        if (!sent) __atomic_fetch_add(&fTxSubmitFailures, 1ULL, __ATOMIC_RELAXED);
     }
-    IOLockUnlock(fNetworkLock);
     freePacket(packet);
     return sent ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
 }

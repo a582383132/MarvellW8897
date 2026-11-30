@@ -1,4 +1,32 @@
-# Marvell 88W8897 for Surface Pro 4: experimental macOS port
+# Marvell 88W8897 for Surface Pro (macOS Sequoia)
+
+This repository builds on [samjay22/MarvellW8897](https://github.com/samjay22/MarvellW8897) to provide a stable **v1.0.3** x86_64 IOKit driver (`MarvellW8897Kext.kext`) and a complete macOS Wi-Fi switching suite (`marvell_wifi_daemon`, `marvell-wifi` CLI, and the native `MarvellWiFi.app` menu bar app) for PCIe Marvell AVASTAR 88W8897 (`11ab:2b38`) on macOS Sequoia via OpenCore.
+
+## What's New in 1.0.2 / 1.0.3
+
+- **Queued TX Stability (1.0.2)**: Dedicated `IOBasicOutputQueue` for TX serialization and atomic-pool hardening (`docs/DRIVER_STABILITY_AUDIT.md`, `tests/atomic_pool_test.py`), eliminating sustained high-throughput download drops (verified up to ~32.9 MB/s with 0% packet loss on Surface Pro 6 / macOS Sequoia 15.8.3).
+- **Live Wi-Fi Switching & Scan Export (1.0.3)**: Adds 3 backward-compatible `IOUserClient` selectors (`Contents/MacOS/MarvellW8897WifiTypes.hpp`):
+  - `17` (`kMarvellMethodRequestMlanDisconnect`): Explicit `MLAN_OID_BSS_STOP` deauthentication without rebooting.
+  - `18` (`kMarvellMethodGetMlanScanResults`): Exports deduplicated nearby networks (SSID, RSSI, channel, 2.4G/5G band flags, security type, BSSID) sorted by signal strength.
+  - `19` (`kMarvellMethodGetMlanConnectionInfo`): Exports active SSID, channel, RSSI, security, and BSSID.
+- **Native Menu Bar App & Multi-Network Daemon**:
+  - `scripts/marvell_wifi_daemon.swift`: Root `LaunchDaemon` handling multi-network priority auto-join, DHCP verification, and authenticated Unix socket IPC (`/var/run/marvellw8897.sock`, `root:admin 0660`).
+  - `scripts/MarvellWiFiApp.swift` + `scripts/generate_app_icon.swift`: Native macOS menu bar app (`MarvellWiFi.app`) for scanning nearby networks, one-click switching between saved networks, joining new/hidden/open networks, disconnecting, and forgetting saved networks.
+  - `scripts/marvell_wifi_ctl.swift`: Non-root `marvell-wifi` CLI (`status`, `scan`, `connect [--open] <SSID>`, `disconnect`, `autojoin`, `list`, `forget`).
+
+### Quick Build & Install (Command Line Tools)
+
+```sh
+git clone --recurse-submodules https://github.com/a582383132/MarvellW8897.git
+cd MarvellW8897
+bash scripts/build_all.sh
+# Inject build/local/MarvellW8897Kext.kext in OpenCore config.plist, then install user-space tools:
+sudo bash scripts/install_marvell_wifi_switcher.sh
+```
+
+---
+
+## Original Upstream Notes
 
 This repository contains an experimental x86_64 IOKit driver for the Surface Pro 4's PCIe Marvell AVASTAR 88W8897 (`11ab:2b38`), plus a macOS host adapter around NXP's GPL-2.0 MLAN protocol core. The target is macOS Sequoia via OpenCore.
 
