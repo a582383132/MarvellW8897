@@ -45,7 +45,7 @@ extern kern_return_t MarvellW8897_start(kmod_info_t *, void *);
 extern kern_return_t MarvellW8897_stop(kmod_info_t *, void *);
 extern kmod_start_func_t _start;
 extern kmod_stop_func_t _stop;
-KMOD_EXPLICIT_DECL(brainworks.driver.MarvellW8897, "1.0.3", _start, _stop)
+KMOD_EXPLICIT_DECL(brainworks.driver.MarvellW8897, "1.0.4", _start, _stop)
 __private_extern__ kmod_start_func_t *_realmain = MarvellW8897_start;
 __private_extern__ kmod_stop_func_t *_antimain = MarvellW8897_stop;
 __private_extern__ int _kext_apple_cc = __APPLE_CC__;

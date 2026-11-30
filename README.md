@@ -1,10 +1,14 @@
 # Marvell 88W8897 for Surface Pro (macOS Sequoia)
 
-This repository builds on [samjay22/MarvellW8897](https://github.com/samjay22/MarvellW8897) to provide a stable **v1.0.3** x86_64 IOKit driver (`MarvellW8897Kext.kext`) and a complete macOS Wi-Fi switching suite (`marvell_wifi_daemon`, `marvell-wifi` CLI, and the native `MarvellWiFi.app` menu bar app) for PCIe Marvell AVASTAR 88W8897 (`11ab:2b38`) on macOS Sequoia via OpenCore.
+This repository builds on [samjay22/MarvellW8897](https://github.com/samjay22/MarvellW8897) to provide a stable **v1.0.4** x86_64 IOKit driver (`MarvellW8897Kext.kext`) and a complete macOS Wi-Fi switching suite (`marvell_wifi_daemon`, `marvell-wifi` CLI, and the native `MarvellWiFi.app` menu bar app) for PCIe Marvell AVASTAR 88W8897 (`11ab:2b38`) on macOS Sequoia via OpenCore.
 
-## What's New in 1.0.2 / 1.0.3
+## What's New in 1.0.2 / 1.0.3 / 1.0.4
 
-- **Queued TX Stability (1.0.2)**: Dedicated `IOBasicOutputQueue` for TX serialization and atomic-pool hardening (`docs/DRIVER_STABILITY_AUDIT.md`, `tests/atomic_pool_test.py`), eliminating sustained high-throughput download drops (verified up to ~32.9 MB/s with 0% packet loss on Surface Pro 6 / macOS Sequoia 15.8.3).
+- **High-Throughput & Low-Latency Data Path (1.0.4)**:
+  - **TX DMA mapping pool**: 256-slot reusable 4 KiB physically contiguous TX DMA bounce pool (and expanded 256-slot RX pool), achieving **99.98% TX DMA reuse** (142k+ hits / 33 created) and **0 TX submit failures** under sustained `networkQuality` load (~440 Mbps downlink, 0% packet loss).
+  - **O(1) DMA mapping hash table**: 256-bucket physical-address hash index replacing O(N) linked-list scans on unmap/sync.
+  - **1 Gbps link speed advertisement & deeper queue**: Advertises `1000000000` bps (`1 Gbps`) for macOS TCP autotuning, increases `IOBasicOutputQueue` to `1024`, and switches RX handoff exit to atomic in-flight tracking (reducing loaded downlink latency by ~26% and idle latency by ~33%).
+- **Queued TX Stability (1.0.2)**: Dedicated `IOBasicOutputQueue` for TX serialization and atomic-pool hardening (`docs/DRIVER_STABILITY_AUDIT.md`, `tests/atomic_pool_test.py`).
 - **Live Wi-Fi Switching & Scan Export (1.0.3)**: Adds 3 backward-compatible `IOUserClient` selectors (`Contents/MacOS/MarvellW8897WifiTypes.hpp`):
   - `17` (`kMarvellMethodRequestMlanDisconnect`): Explicit `MLAN_OID_BSS_STOP` deauthentication without rebooting.
   - `18` (`kMarvellMethodGetMlanScanResults`): Exports deduplicated nearby networks (SSID, RSSI, channel, 2.4G/5G band flags, security type, BSSID) sorted by signal strength.

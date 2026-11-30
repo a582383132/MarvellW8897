@@ -155,7 +155,7 @@ OSDefineMetaClassAndStructors(MarvellW8897Controller, IOEthernetController)
 IOOutputQueue* MarvellW8897Controller::createOutputQueue()
 {
     // Serialize MLAN submissions independently of receive and link-state updates.
-    return IOBasicOutputQueue::withTarget(this, 256);
+    return IOBasicOutputQueue::withTarget(this, 1024);
 }
 
 void MarvellW8897Controller::releaseMappedBars()
@@ -346,7 +346,7 @@ void MarvellW8897Controller::stop(IOService* provider)
         __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
         __atomic_store_n(&fNetworkEnabled, false, __ATOMIC_RELEASE);
         fLinkAssociated = false;
-        while (fRxInFlight != 0)
+        while (__atomic_load_n(&fRxInFlight, __ATOMIC_ACQUIRE) != 0)
             IOLockSleep(fNetworkLock, &fRxInFlight, THREAD_UNINT);
         interface = __atomic_exchange_n(&fNetworkInterface, nullptr,
                                         __ATOMIC_ACQ_REL);
@@ -882,10 +882,10 @@ void MarvellW8897Controller::mlanCoreReady(const uint8_t mac[6], bool associated
 
     if (!fNetworkInterface) {
         OSDictionary* media = OSDictionary::withCapacity(1);
-        // Publish a nonzero nominal link rate until MLAN exposes the actual
-        // negotiated rate. macOS uses this value for the interface bandwidth.
+        // Advertise Gigabit link speed so macOS TCP autotuning and interface
+        // queues size for 802.11ac 2x2 80 MHz throughput instead of 100 Mbps.
         IONetworkMedium* automatic = IONetworkMedium::medium(
-            kIOMediumEthernetAuto, 100000000ULL);
+            kIOMediumEthernetAuto, 1000000000ULL);
         IONetworkInterface* attached = nullptr;
         if (!media || !automatic || !IONetworkMedium::addMedium(media, automatic) ||
             !publishMediumDictionary(media) ||
@@ -988,7 +988,7 @@ bool MarvellW8897Controller::receiveEthernetFrame(const uint8_t* bytes, uint32_t
         fLinkAssociated && fNetworkInterface) {
         interface = fNetworkInterface;
         interface->retain();
-        ++fRxInFlight;
+        __atomic_add_fetch(&fRxInFlight, 1U, __ATOMIC_ACQ_REL);
     }
     IOLockUnlock(fNetworkLock);
     if (!interface) {
@@ -998,9 +998,12 @@ bool MarvellW8897Controller::receiveEthernetFrame(const uint8_t* bytes, uint32_t
     // Direct handoff avoids sharing the interface's unprotected input queue.
     // stop() waits for this handoff before detaching the interface.
     interface->inputPacket(packet, length, 0);
-    IOLockLock(fNetworkLock);
-    if (--fRxInFlight == 0) IOLockWakeup(fNetworkLock, &fRxInFlight, false);
-    IOLockUnlock(fNetworkLock);
+    if (__atomic_sub_fetch(&fRxInFlight, 1U, __ATOMIC_ACQ_REL) == 0 &&
+        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+        IOLockLock(fNetworkLock);
+        IOLockWakeup(fNetworkLock, &fRxInFlight, false);
+        IOLockUnlock(fNetworkLock);
+    }
     interface->release();
     return true;
 }

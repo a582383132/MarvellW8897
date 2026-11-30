@@ -41,10 +41,15 @@ struct Context {
     void* adapter;
     IOLock* mappingLock;
     DmaMapping* mappings;
+    DmaMapping* mappingBuckets[256];
     DmaMapping* reusableRxMappings;
     t_u32 reusableRxCount;
     t_u64 reusableRxHits;
     t_u64 rxMappingsCreated;
+    DmaMapping* reusableTxMappings;
+    t_u32 reusableTxCount;
+    t_u64 reusableTxHits;
+    t_u64 txMappingsCreated;
     thread_call_t mainCall;
     thread_call_t rxCall;
     thread_call_t txCall;
@@ -108,11 +113,14 @@ struct Context {
 
 struct DmaMapping {
     DmaMapping* next;
+    DmaMapping* previous;
+    DmaMapping* bucketNext;
     IOBufferMemoryDescriptor* buffer;
     IODMACommand* command;
     t_u8* caller;
     t_u8* bytes;
     t_u64 address;
+    t_u32 capacity;
     t_u32 size;
     t_u32 direction;
     bool owned;
@@ -138,7 +146,10 @@ struct Allocation {
 
 namespace {
 constexpr uint64_t kAllocationMagic = 0x4d4c414e38383937ULL;
+constexpr t_u32 kDmaToDevice = 1;
 constexpr t_u32 kDmaFromDevice = 2;
+constexpr t_u32 kTxPoolCapacity = 4096;
+constexpr t_u32 kMaxCachedMappings = 256;
 constexpr size_t kAtomicAllocationSize = 16384;
 constexpr unsigned kAtomicAllocationCount = 256;
 
@@ -557,15 +568,16 @@ void releaseMapping(DmaMapping* mapping)
     deallocate(mapping);
 }
 
-DmaMapping* createMapping(t_u32 size)
+DmaMapping* createMapping(t_u32 capacity)
 {
-    if (size == 0) return nullptr;
+    if (capacity == 0) return nullptr;
     auto* mapping = static_cast<DmaMapping*>(allocate(sizeof(DmaMapping)));
     if (!mapping) return nullptr;
-    mapping->size = size;
+    mapping->capacity = capacity;
+    mapping->size = capacity;
     mapping->buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
-        size, 0xffffffffULL);
+        capacity, 0xffffffffULL);
     if (!mapping->buffer) {
         releaseMapping(mapping);
         return nullptr;
@@ -575,10 +587,10 @@ DmaMapping* createMapping(t_u32 size)
         releaseMapping(mapping);
         return nullptr;
     }
-    mapping->buffer->setLength(size);
+    mapping->buffer->setLength(capacity);
     mapping->command = IODMACommand::withSpecification(
-        kIODMACommandOutputHost64, 32, size,
-        IODMACommand::kMapped, size, 256);
+        kIODMACommandOutputHost64, 32, capacity,
+        IODMACommand::kMapped, capacity, 256);
     if (!mapping->command ||
         mapping->command->setMemoryDescriptor(mapping->buffer, true) != kIOReturnSuccess) {
         releaseMapping(mapping);
@@ -589,7 +601,7 @@ DmaMapping* createMapping(t_u32 size)
     IODMACommand::Segment64 segment {};
     UInt32 count = 1;
     if (mapping->command->gen64IOVMSegments(&offset, &segment, &count) != kIOReturnSuccess ||
-        count != 1 || segment.fLength < size || segment.fIOVMAddr > 0xffffffffULL) {
+        count != 1 || segment.fLength < capacity || segment.fIOVMAddr > 0xffffffffULL) {
         releaseMapping(mapping);
         return nullptr;
     }
@@ -597,11 +609,22 @@ DmaMapping* createMapping(t_u32 size)
     return mapping;
 }
 
+unsigned mappingBucket(t_u64 address)
+{
+    return static_cast<unsigned>(((address >> 8) ^ (address >> 16) ^
+                                  (address >> 24)) & 255U);
+}
+
 void addMapping(Context* host, DmaMapping* mapping)
 {
     IOLockLock(host->mappingLock);
+    const unsigned bucket = mappingBucket(mapping->address);
+    mapping->previous = nullptr;
     mapping->next = host->mappings;
+    if (mapping->next) mapping->next->previous = mapping;
     host->mappings = mapping;
+    mapping->bucketNext = host->mappingBuckets[bucket];
+    host->mappingBuckets[bucket] = mapping;
     IOLockUnlock(host->mappingLock);
 }
 
@@ -609,28 +632,37 @@ DmaMapping* takeMapping(Context* host, t_u8* bytes, t_u64 address, t_u32 size, b
 {
     if (!host || !host->mappingLock) return nullptr;
     IOLockLock(host->mappingLock);
-    DmaMapping** link = &host->mappings;
+    DmaMapping** link = &host->mappingBuckets[mappingBucket(address)];
     while (*link && ((*link)->caller != bytes || (*link)->address != address ||
                      (*link)->size != size || (*link)->owned != owned)) {
-        link = &(*link)->next;
+        link = &(*link)->bucketNext;
     }
     DmaMapping* found = *link;
-    if (found) *link = found->next;
+    if (found) {
+        *link = found->bucketNext;
+        if (found->previous) found->previous->next = found->next;
+        else host->mappings = found->next;
+        if (found->next) found->next->previous = found->previous;
+        found->next = nullptr;
+        found->previous = nullptr;
+        found->bucketNext = nullptr;
+    }
     IOLockUnlock(host->mappingLock);
     return found;
 }
 
-// Keep a bounded pool of prepared RX bounce buffers. The 8897 replaces its
-// receive ring buffer after each packet, so otherwise every packet allocates
-// and prepares a new IODMACommand and physically contiguous buffer.
+// Keep bounded pools of prepared RX and TX bounce buffers so hot-path packets
+// reuse pre-mapped 32-bit physically contiguous DMA buffers without per-packet
+// IOBufferMemoryDescriptor / IODMACommand allocation and teardown.
 DmaMapping* takeReusableRxMapping(Context* host, t_u32 size)
 {
     IOLockLock(host->mappingLock);
     DmaMapping** link = &host->reusableRxMappings;
-    while (*link && (*link)->size != size) link = &(*link)->next;
+    while (*link && (*link)->capacity != size) link = &(*link)->next;
     DmaMapping* mapping = *link;
     if (mapping) {
         *link = mapping->next;
+        mapping->next = nullptr;
         --host->reusableRxCount;
         __atomic_fetch_add(&host->reusableRxHits, 1ULL, __ATOMIC_RELAXED);
     }
@@ -642,11 +674,46 @@ bool cacheRxMapping(Context* host, DmaMapping* mapping)
 {
     bool cached = false;
     IOLockLock(host->mappingLock);
-    if (!isShuttingDown(host) && host->reusableRxCount < 128) {
+    if (!isShuttingDown(host) && host->reusableRxCount < kMaxCachedMappings) {
         mapping->caller = nullptr;
+        mapping->previous = nullptr;
+        mapping->bucketNext = nullptr;
         mapping->next = host->reusableRxMappings;
         host->reusableRxMappings = mapping;
         ++host->reusableRxCount;
+        cached = true;
+    }
+    IOLockUnlock(host->mappingLock);
+    return cached;
+}
+
+DmaMapping* takeReusableTxMapping(Context* host, t_u32 minCapacity)
+{
+    IOLockLock(host->mappingLock);
+    DmaMapping** link = &host->reusableTxMappings;
+    while (*link && (*link)->capacity < minCapacity) link = &(*link)->next;
+    DmaMapping* mapping = *link;
+    if (mapping) {
+        *link = mapping->next;
+        mapping->next = nullptr;
+        --host->reusableTxCount;
+        __atomic_fetch_add(&host->reusableTxHits, 1ULL, __ATOMIC_RELAXED);
+    }
+    IOLockUnlock(host->mappingLock);
+    return mapping;
+}
+
+bool cacheTxMapping(Context* host, DmaMapping* mapping)
+{
+    bool cached = false;
+    IOLockLock(host->mappingLock);
+    if (!isShuttingDown(host) && host->reusableTxCount < kMaxCachedMappings) {
+        mapping->caller = nullptr;
+        mapping->previous = nullptr;
+        mapping->bucketNext = nullptr;
+        mapping->next = host->reusableTxMappings;
+        host->reusableTxMappings = mapping;
+        ++host->reusableTxCount;
         cached = true;
     }
     IOLockUnlock(host->mappingLock);
@@ -661,6 +728,12 @@ void releaseCachedRxMappings(Context* host)
         releaseMapping(mapping);
     }
     host->reusableRxCount = 0;
+    while (host->reusableTxMappings) {
+        DmaMapping* mapping = host->reusableTxMappings;
+        host->reusableTxMappings = mapping->next;
+        releaseMapping(mapping);
+    }
+    host->reusableTxCount = 0;
 }
 
 mlan_status allocDmaCallback(t_void* value, t_u32 size, t_u8** out, t_u64* address)
@@ -673,6 +746,7 @@ mlan_status allocDmaCallback(t_void* value, t_u32 size, t_u8** out, t_u64* addre
     if (!mapping) return MLAN_STATUS_FAILURE;
     mapping->owned = true;
     mapping->caller = mapping->bytes;
+    mapping->size = size;
     addMapping(host, mapping);
     *out = mapping->bytes;
     *address = mapping->address;
@@ -691,20 +765,32 @@ mlan_status mapCallback(t_void* value, t_u8* bytes, t_u64* address,
                         t_u32 size, t_u32 direction)
 {
     auto* host = static_cast<Context*>(value);
-    if (!host || !bytes || !address || direction > 2) return MLAN_STATUS_FAILURE;
+    if (!host || !bytes || !address || size == 0 || direction > 2) return MLAN_STATUS_FAILURE;
     *address = 0;
-    DmaMapping* mapping = direction == kDmaFromDevice
-        ? takeReusableRxMapping(host, size) : nullptr;
-    if (!mapping) {
+    DmaMapping* mapping = nullptr;
+    if (direction == kDmaFromDevice) {
+        mapping = takeReusableRxMapping(host, size);
+        if (!mapping) {
+            mapping = createMapping(size);
+            if (mapping)
+                __atomic_fetch_add(&host->rxMappingsCreated, 1ULL, __ATOMIC_RELAXED);
+        }
+    } else if (direction == kDmaToDevice && size <= kTxPoolCapacity) {
+        mapping = takeReusableTxMapping(host, kTxPoolCapacity);
+        if (!mapping) {
+            mapping = createMapping(kTxPoolCapacity);
+            if (mapping)
+                __atomic_fetch_add(&host->txMappingsCreated, 1ULL, __ATOMIC_RELAXED);
+        }
+    } else {
         mapping = createMapping(size);
-        if (mapping && direction == kDmaFromDevice)
-            __atomic_fetch_add(&host->rxMappingsCreated, 1ULL, __ATOMIC_RELAXED);
     }
     if (!mapping) return MLAN_STATUS_FAILURE;
     mapping->owned = false;
     mapping->caller = bytes;
+    mapping->size = size;
     mapping->direction = direction;
-    if (direction == 0 || direction == 1) {
+    if (direction == 0 || direction == kDmaToDevice) {
         bcopy(bytes, mapping->bytes, size);
         if (mapping->command->synchronize(kIODirectionOut) != kIOReturnSuccess) {
             releaseMapping(mapping);
@@ -719,18 +805,24 @@ mlan_status mapCallback(t_void* value, t_u8* bytes, t_u64* address,
 mlan_status unmapCallback(t_void* value, t_u8* bytes, t_u64 address,
                           t_u32 size, t_u32 direction)
 {
-    auto* mapping = takeMapping(static_cast<Context*>(value), bytes, address, size, false);
+    auto* host = static_cast<Context*>(value);
+    auto* mapping = takeMapping(host, bytes, address, size, false);
     if (!mapping) return MLAN_STATUS_FAILURE;
     mlan_status result = MLAN_STATUS_SUCCESS;
     if (direction != mapping->direction) result = MLAN_STATUS_FAILURE;
-    if (mapping->direction == 0 || mapping->direction == 2) {
+    if (mapping->direction == 0 || mapping->direction == kDmaFromDevice) {
         if (mapping->command->synchronize(kIODirectionIn) != kIOReturnSuccess)
             result = MLAN_STATUS_FAILURE;
         else bcopy(mapping->bytes, bytes, size);
     }
-    if (result != MLAN_STATUS_SUCCESS || mapping->direction != kDmaFromDevice ||
-        !cacheRxMapping(static_cast<Context*>(value), mapping))
-        releaseMapping(mapping);
+    bool recycled = false;
+    if (result == MLAN_STATUS_SUCCESS) {
+        if (mapping->direction == kDmaFromDevice)
+            recycled = cacheRxMapping(host, mapping);
+        else if (mapping->direction == kDmaToDevice && mapping->capacity == kTxPoolCapacity)
+            recycled = cacheTxMapping(host, mapping);
+    }
+    if (!recycled) releaseMapping(mapping);
     return result;
 }
 
@@ -741,9 +833,9 @@ mlan_status syncDmaCallback(t_void* value, t_u32 size, t_u64 address,
     if (!host || !host->mappingLock || direction > MOAL_DMA_SYNC_FROM_DEVICE)
         return MLAN_STATUS_FAILURE;
     IOLockLock(host->mappingLock);
-    DmaMapping* mapping = host->mappings;
-    while (mapping && (mapping->address != address || size > mapping->size))
-        mapping = mapping->next;
+    DmaMapping* mapping = host->mappingBuckets[mappingBucket(address)];
+    while (mapping && (mapping->address != address || size > mapping->capacity))
+        mapping = mapping->bucketNext;
     if (!mapping) {
         IOLockUnlock(host->mappingLock);
         return MLAN_STATUS_FAILURE;
@@ -1594,7 +1686,8 @@ Context* registerCore(MarvellW8897Controller* controller)
     // firmware. A zero mask strips every low capability bit, leaving 11b only.
     device.dev_cap_mask = 0xffffffffU;
     // MLAN copies this into rx_buf_size before creating the PCIe RX ring.
-    // The NXP Linux host defaults to 4 KiB when 8 KiB AMSDU RX is disabled.
+    // 88W8897 HW_SPEC caps rx_buf_size at 4 KiB; requesting 8 KiB causes a
+    // map(8192)/unmap(4096) size mismatch after HW_SPEC shrinks rx_buf_size.
     device.amsdu_rx_size = MLAN_RX_DATA_BUF_SIZE_4K;
     device.indication_gpio = 0xff;
     // Keep the radio awake while Recovery downloads the installer. MLAN's
@@ -1774,6 +1867,10 @@ bool getStatus(Context* host, unsigned long long out[6])
             __atomic_load_n(&host->reusableRxHits, __ATOMIC_RELAXED), 64);
         host->controller->setProperty("MarvellRxMappingsCreated",
             __atomic_load_n(&host->rxMappingsCreated, __ATOMIC_RELAXED), 64);
+        host->controller->setProperty("MarvellTxMappingReuseHits",
+            __atomic_load_n(&host->reusableTxHits, __ATOMIC_RELAXED), 64);
+        host->controller->setProperty("MarvellTxMappingsCreated",
+            __atomic_load_n(&host->txMappingsCreated, __ATOMIC_RELAXED), 64);
     }
     out[0] = host->adapter ? 1 : 0;
     out[1] = __atomic_load_n(&host->initComplete, __ATOMIC_ACQUIRE);
